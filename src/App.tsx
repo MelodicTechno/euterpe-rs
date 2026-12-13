@@ -6,7 +6,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { ConfirmDialog } from './components/ConfirmDialog';
+import { ExitDialog } from './components/ExitDialog';
 import { ImportDropzone } from './components/ImportDropzone';
 import { InfoDialog } from './components/InfoDialog';
 import { LyricLineList } from './components/LyricLineList';
@@ -15,6 +15,7 @@ import { PlayerBar } from './components/PlayerBar';
 import { PreviewBar } from './components/PreviewBar';
 import { Toast, type ToastKind, type ToastMessage } from './components/Toast';
 import { useAppMenu } from './hooks/useAppMenu';
+import { useExitGuard } from './hooks/useExitGuard';
 import { useAudioPlayer } from './hooks/useAudioPlayer';
 import { useFileDrop } from './hooks/useFileDrop';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
@@ -65,12 +66,12 @@ export default function App() {
   );
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const toastCounter = useRef(0);
-  const [pendingPaths, setPendingPaths] = useState<string[] | null>(null);
   const [exporting, setExporting] = useState(false);
   const [infoDialog, setInfoDialog] = useState<'shortcuts' | 'about' | null>(
     null,
   );
   const [invalidLineIds, setInvalidLineIds] = useState<string[]>([]);
+  const [exitSaving, setExitSaving] = useState(false);
 
   const notify = useCallback((kind: ToastKind, text: string) => {
     toastCounter.current += 1;
@@ -78,6 +79,10 @@ export default function App() {
   }, []);
 
   const dismissToast = useCallback(() => setToast(null), []);
+
+  const exitGuard = useExitGuard({
+    shouldBlock: () => hasUnsavedChanges(state),
+  });
 
   const handleAudioError = useCallback(
     (message: string) => notify('error', message),
@@ -249,13 +254,11 @@ export default function App() {
       if (paths.length === 0) {
         return;
       }
-      if (hasUnsavedChanges(state)) {
-        setPendingPaths(paths);
-        return;
-      }
+      // Importing replaces the matching content immediately: asking first only
+      // interrupted the common "audio, then lyrics" flow.
       void applyImport(paths);
     },
-    [applyImport, state],
+    [applyImport],
   );
 
   const handlePick = useCallback(async () => {
@@ -270,9 +273,9 @@ export default function App() {
   }, [notify, requestImport]);
 
   const saveProject = useCallback(
-    async (forceDialog: boolean) => {
+    async (forceDialog: boolean): Promise<boolean> => {
       if (!hasSessionContent(state)) {
-        return;
+        return false;
       }
 
       try {
@@ -283,7 +286,7 @@ export default function App() {
               )
             : state.projectPath;
         if (!target) {
-          return;
+          return false;
         }
 
         const path = ensureProjectExtension(target);
@@ -296,8 +299,10 @@ export default function App() {
           }),
         );
         dispatch({ type: 'project/saved', path });
+        return true;
       } catch (error) {
         notify('error', getErrorMessage(error, '保存工程失败，请重试。'));
+        return false;
       }
     },
     [notify, state],
@@ -555,19 +560,6 @@ export default function App() {
 
       {toast && <Toast toast={toast} onDismiss={dismissToast} />}
 
-      {pendingPaths && (
-        <ConfirmDialog
-          title="替换当前内容？"
-          message="当前存在尚未保存到工程的修改。导入新文件或工程会替换当前会话内容，确定继续吗？"
-          onCancel={() => setPendingPaths(null)}
-          onConfirm={() => {
-            const paths = pendingPaths;
-            setPendingPaths(null);
-            void applyImport(paths);
-          }}
-        />
-      )}
-
       {infoDialog === 'shortcuts' && (
         <InfoDialog
           title="Keyboard Shortcuts"
@@ -600,6 +592,27 @@ export default function App() {
           <p className="mt-1">本地歌词打点与 SRT 导出工具。</p>
           <p className="mt-1">版本 0.1.0</p>
         </InfoDialog>
+      )}
+
+      {/* Rendered last with the highest z-index: nothing may cover the exit prompt. */}
+      {exitGuard.pending && (
+        <ExitDialog
+          busy={exitSaving}
+          onCancel={() => exitGuard.cancelExit()}
+          onExit={() => exitGuard.confirmExit()}
+          onSaveAndExit={() => {
+            if (exitSaving) {
+              return;
+            }
+            setExitSaving(true);
+            void saveProject(false).then((saved) => {
+              setExitSaving(false);
+              if (saved) {
+                exitGuard.confirmExit();
+              }
+            });
+          }}
+        />
       )}
 
       <span className="sr-only" aria-live="polite">

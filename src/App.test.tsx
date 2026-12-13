@@ -5,6 +5,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
@@ -35,6 +36,10 @@ const mocks = vi.hoisted(() => {
     windowState: {
       setTitle: vi.fn(),
       close: vi.fn(),
+      onCloseRequested: vi.fn(),
+    },
+    closeHandler: {
+      current: null as null | ((event: { preventDefault: () => void }) => void),
     },
     openFiles: vi.fn(),
     readFileBytes: vi.fn(),
@@ -144,7 +149,24 @@ beforeEach(() => {
   mocks.writeTextAtomic.mockResolvedValue(undefined);
   mocks.windowState.setTitle.mockResolvedValue(undefined);
   mocks.windowState.close.mockResolvedValue(undefined);
+  mocks.closeHandler.current = null;
+  mocks.windowState.onCloseRequested.mockImplementation(
+    async (handler: (event: { preventDefault: () => void }) => void) => {
+      mocks.closeHandler.current = handler;
+      return () => undefined;
+    },
+  );
 });
+
+function requestClose(): { preventDefault: ReturnType<typeof vi.fn> } {
+  const handler = mocks.closeHandler.current;
+  if (!handler) {
+    throw new Error('退出守卫尚未订阅关闭请求');
+  }
+  const event = { preventDefault: vi.fn() };
+  act(() => handler(event));
+  return event;
+}
 
 describe('App shell', () => {
   it('has no in-app title, project label, shortcut hint or import button', () => {
@@ -198,6 +220,158 @@ describe('App shell', () => {
     await user.click(screen.getByRole('button', { name: '关闭' }));
 
     act(() => menu().onExit());
+    expect(mocks.windowState.close).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('exit guard', () => {
+  const exitDialogTitle = '退出前保存？';
+
+  function exitDialog(): HTMLElement | null {
+    const title = screen.queryByText(exitDialogTitle);
+    return (title?.closest('[role="dialog"]') as HTMLElement | null) ?? null;
+  }
+
+  it('lets a clean session close without asking', async () => {
+    render(<App />);
+
+    const event = requestClose();
+
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    expect(exitDialog()).toBeNull();
+  });
+
+  it('intercepts the close when there are unsaved changes', async () => {
+    await importAudioAndLyrics();
+    await markFirstLine();
+
+    const event = requestClose();
+
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    expect(exitDialog()).not.toBeNull();
+  });
+
+  it('keeps the session when the dialog is cancelled', async () => {
+    const user = await importAudioAndLyrics();
+    await markFirstLine();
+    requestClose();
+
+    await user.click(
+      within(exitDialog() as HTMLElement).getByRole('button', { name: '取消' }),
+    );
+
+    expect(exitDialog()).toBeNull();
+    expect(mocks.windowState.close).not.toHaveBeenCalled();
+    expect(mocks.windowState.setTitle).toHaveBeenLastCalledWith(
+      '未命名.eusrt*',
+    );
+  });
+
+  it('closes immediately when the dialog chooses direct exit', async () => {
+    const user = await importAudioAndLyrics();
+    await markFirstLine();
+    requestClose();
+
+    await user.click(
+      within(exitDialog() as HTMLElement).getByRole('button', {
+        name: '直接退出',
+      }),
+    );
+
+    expect(mocks.windowState.close).toHaveBeenCalledTimes(1);
+    expect(mocks.writeTextAtomic).not.toHaveBeenCalled();
+  });
+
+  it('saves before closing when the project already has a path', async () => {
+    const user = await importAudioAndLyrics();
+    await markFirstLine();
+
+    mocks.saveProjectDialog.mockResolvedValueOnce('C:\\out\\song.eusrt');
+    menu().onSave();
+    await waitFor(() => expect(mocks.windowState.setTitle).toHaveBeenLastCalledWith('song.eusrt'));
+
+    await markFirstLine();
+    requestClose();
+    await waitFor(() => expect(exitDialog()).not.toBeNull());
+
+    await user.click(
+      within(exitDialog() as HTMLElement).getByRole('button', {
+        name: '保存并退出',
+      }),
+    );
+
+    await waitFor(() => expect(mocks.windowState.close).toHaveBeenCalledTimes(1));
+    expect(mocks.writeTextAtomic).toHaveBeenCalledTimes(2);
+  });
+
+  it('stays open when the save dialog is cancelled', async () => {
+    const user = await importAudioAndLyrics();
+    await markFirstLine();
+
+    mocks.saveProjectDialog.mockResolvedValueOnce(null);
+    requestClose();
+    await waitFor(() => expect(exitDialog()).not.toBeNull());
+
+    await user.click(
+      within(exitDialog() as HTMLElement).getByRole('button', {
+        name: '保存并退出',
+      }),
+    );
+
+    await waitFor(() => expect(mocks.saveProjectDialog).toHaveBeenCalled());
+    expect(mocks.windowState.close).not.toHaveBeenCalled();
+    expect(exitDialog()).not.toBeNull();
+  });
+
+  it('stays open and reports an error when saving fails', async () => {
+    const user = await importAudioAndLyrics();
+    await markFirstLine();
+
+    mocks.saveProjectDialog.mockResolvedValueOnce('C:\\out\\song.eusrt');
+    mocks.writeTextAtomic.mockRejectedValueOnce(new Error('disk full'));
+    requestClose();
+    await waitFor(() => expect(exitDialog()).not.toBeNull());
+
+    await user.click(
+      within(exitDialog() as HTMLElement).getByRole('button', {
+        name: '保存并退出',
+      }),
+    );
+
+    expect(await screen.findByText('disk full')).toBeInTheDocument();
+    expect(mocks.windowState.close).not.toHaveBeenCalled();
+    expect(exitDialog()).not.toBeNull();
+  });
+
+  it('routes File > Exit through the same close request', async () => {
+    await importAudioAndLyrics();
+    await markFirstLine();
+
+    menu().onExit();
+
+    // File > Exit only calls close(); the guard is what decides whether to ask.
+    expect(mocks.windowState.close).toHaveBeenCalledTimes(1);
+    const event = requestClose();
+    expect(event.preventDefault).toHaveBeenCalledTimes(1);
+    expect(exitDialog()).not.toBeNull();
+  });
+
+  it('keeps the exit prompt usable while another dialog is open', async () => {
+    const user = await importAudioAndLyrics();
+    await markFirstLine();
+
+    menu().onShowShortcuts();
+    expect(await screen.findByText('Keyboard Shortcuts')).toBeInTheDocument();
+
+    requestClose();
+    await waitFor(() => expect(exitDialog()).not.toBeNull());
+
+    await user.click(
+      within(exitDialog() as HTMLElement).getByRole('button', {
+        name: '直接退出',
+      }),
+    );
+
     expect(mocks.windowState.close).toHaveBeenCalledTimes(1);
   });
 });
@@ -503,29 +677,8 @@ describe('App workflow', () => {
     expect(mocks.playerState.seek).toHaveBeenCalledWith(5000);
   });
 
-  it('keeps the session when a dirty replacement is cancelled', async () => {
-    const user = await importAudioAndLyrics();
-    await markFirstLine();
-
-    mocks.openFiles.mockResolvedValueOnce([
-      'C:\\music\\other.mp3',
-      'C:\\music\\other.txt',
-    ]);
-    menu().onImport();
-
-    expect(await screen.findByRole('dialog')).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '取消' }));
-
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(screen.getByText('第一行')).toBeInTheDocument();
-    expect(screen.getByLabelText('第1行结束时间')).toHaveValue(
-      '00:00:07,000',
-    );
-  });
-
-  it('replaces content and clears timings after confirmation', async () => {
-    const user = await importAudioAndLyrics();
-    await markFirstLine();
+  it('imports new media immediately without asking to replace', async () => {
+    await importAudioAndLyrics();
 
     mocks.openFiles.mockResolvedValueOnce([
       'C:\\music\\other.mp3',
@@ -538,11 +691,27 @@ describe('App workflow', () => {
     );
 
     menu().onImport();
-    await user.click(await screen.findByRole('button', { name: '确认替换' }));
 
+    // No replacement confirmation may appear any more.
     expect(await screen.findByText('全新的歌词')).toBeInTheDocument();
+    expect(screen.queryByText('替换当前内容？')).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(screen.queryByText('第一行')).not.toBeInTheDocument();
     expect(screen.getByLabelText('第1行开始时间')).toHaveValue('');
+  });
+
+  it('imports lyrics into an audio-only session without asking', async () => {
+    mocks.openFiles.mockResolvedValueOnce(['C:\\music\\song.mp3']);
+    render(<App />);
+    menu().onImport();
+    await waitFor(() => expect(mocks.openFiles).toHaveBeenCalledTimes(1));
+
+    mocks.openFiles.mockResolvedValueOnce(['C:\\music\\歌词 文件.txt']);
+    menu().onImport();
+
+    expect(await screen.findByText('第一行')).toBeInTheDocument();
+    expect(screen.queryByText('替换当前内容？')).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
   it('centers the first lyric before the first timestamp in preview', async () => {
