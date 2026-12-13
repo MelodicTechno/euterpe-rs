@@ -38,6 +38,16 @@ npm run build          # 类型检查 + 前端产物
 npm run tauri build    # Windows NSIS 安装包，可执行文件为 Euterpe.exe
 ```
 
+## 发布
+
+推送形如 `v0.2.0` 的 tag 会触发 `.github/workflows/release.yml`：在 `windows-latest` 上跑测试、构建 NSIS 安装包与免安装 `Euterpe.exe`，并用该 tag 建 GitHub Release 附上这两个文件。
+
+tag 必须与 `src-tauri/tauri.conf.json` 和 `package.json` 里的 `version` 一致，否则工作流在第一步就失败（避免产出名字与 tag 对不上的包）。发布流程：
+
+1. 把 `src-tauri/tauri.conf.json` 与 `package.json` 的 `version` 改成新版本并提交；
+2. `git tag v0.2.0`；
+3. `git push origin main --follow-tags`。
+
 ## 使用流程
 
 1. 通过 `File > Import` 或把文件拖入窗口导入。可以同时导入一个音频与一个歌词文件；`.eusrt` 工程需要单独导入。
